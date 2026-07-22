@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../samples/playground_templates.dart';
+import '../widgets/json_tree_editor.dart';
 
 /// A live JSON → UI playground.
 ///
@@ -27,9 +28,8 @@ class PlaygroundScreen extends StatefulWidget {
 }
 
 class _PlaygroundScreenState extends State<PlaygroundScreen> {
-  late final TextEditingController _jsonCtrl;
+  late final JsonTreeEditorController _treeCtrl;
   late final TextEditingController _searchCtrl;
-  late final FocusNode _editorFocus;
   late final FocusNode _searchFocus;
   late final _PlaygroundController _uiController;
 
@@ -43,45 +43,23 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
   bool _searchOpen = false;
   String _query = '';
   bool _caseSensitive = false;
-  List<int> _matchStarts = const [];
-  int _matchIndex = -1; // current highlighted match (0-based); -1 = none
-  String _lastText = ''; // guards the controller listener against loops
-
-  // ── Line-number gutter ──────────────────────────────────────────────
-  late final ScrollController _scrollCtrl;
-  int _lineCount = 1;
-  // True while WE are writing a selection (to highlight a match) so the
-  // controller listener doesn't recurse / rebuild mid-build.
-  bool _applyingSelection = false;
 
   @override
   void initState() {
     super.initState();
     DynamicUIBootstrap.registerDefaults();
     _uiController = _PlaygroundController();
-    _jsonCtrl = TextEditingController(text: playgroundTemplates.first.json);
+    _treeCtrl = JsonTreeEditorController();
+    _treeCtrl.loadFromString(playgroundTemplates.first.json);
     _searchCtrl = TextEditingController();
-    _scrollCtrl = ScrollController();
-    // The editor's FocusNode intercepts Enter *while the find bar is open*.
-    // After the first Enter moves focus here (to paint the match highlight +
-    // scroll to it), subsequent Enters keep cycling matches — and no newline
-    // is inserted while searching.
-    _editorFocus = FocusNode(onKeyEvent: _onEditorKeyEvent);
-    // The search box's FocusNode also intercepts Enter / Shift+Enter.
     _searchFocus = FocusNode(onKeyEvent: _onSearchKeyEvent);
-    _lastText = _jsonCtrl.text;
-    _lineCount = '\n'.allMatches(_lastText).length + 1;
-    _jsonCtrl.addListener(_onControllerChanged);
     _render(); // render the default template immediately.
   }
 
   @override
   void dispose() {
-    _jsonCtrl.removeListener(_onControllerChanged);
-    _jsonCtrl.dispose();
+    _treeCtrl.dispose();
     _searchCtrl.dispose();
-    _scrollCtrl.dispose();
-    _editorFocus.dispose();
     _searchFocus.dispose();
     _uiController.dispose();
     super.dispose();
@@ -90,13 +68,10 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
   // ── JSON render / beautify ────────────────────────────────────────────
 
   void _render() {
-    final source = _jsonCtrl.text;
     try {
+      final source = _treeCtrl.toJsonString();
       final parsed = jsonDecode(source);
       final components = UIComponent.fromJsonList(parsed);
-      // Pretty-print the JSON back into the editor so the rendered source is
-      // always tidy (2-space indent, stable key order from jsonDecode).
-      _jsonCtrl.text = _beautify(parsed);
       setState(() {
         _components = components;
         _error = null;
@@ -110,46 +85,18 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
   }
 
   void _loadTemplate(PlaygroundTemplate t) {
-    _jsonCtrl.text = t.json;
+    _treeCtrl.loadFromString(t.json);
     _render();
   }
 
   void _formatJson() {
     try {
-      final decoded = jsonDecode(_jsonCtrl.text);
-      _jsonCtrl.text = _beautify(decoded);
+      final formatted = _treeCtrl.toJsonString();
+      _treeCtrl.loadFromString(formatted);
       setState(() => _error = null);
     } catch (e) {
       setState(() => _error = 'Tidak bisa format: $e');
     }
-  }
-
-  /// Re-encode any decoded JSON value with a stable 2-space indent.
-  String _beautify(dynamic decoded) =>
-      const JsonEncoder.withIndent('  ').convert(decoded);
-
-  // ── Find bar logic ────────────────────────────────────────────────────
-
-  /// Listens to the editor's controller so matches stay in sync when the text
-  /// changes (typing, beautify, template load). Guarded by [_lastText] so the
-  /// selection we set here doesn't recurse.
-  /// Controller listener: keeps the line-number gutter and (while the find
-  /// bar is open) the search matches in sync. Guarded by
-  /// [_applyingSelection] so the selections WE write (to highlight a match)
-  /// don't recurse or trigger a "setState during build".
-  void _onControllerChanged() {
-    if (_applyingSelection) return;
-    final t = _jsonCtrl.text;
-    if (t == _lastText) {
-      // Selection-only change (user moved the caret) → refresh the
-      // current-line highlight in the gutter.
-      if (mounted) setState(() {});
-      return;
-    }
-    _lastText = t;
-    _lineCount = '\n'.allMatches(t).length + 1;
-    if (_searchOpen) _recomputeMatches();
-    if (mounted) setState(() {});
   }
 
   void _toggleSearch() {
@@ -160,28 +107,20 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
       } else {
         _searchCtrl.clear();
         _query = '';
-        _matchStarts = const [];
-        _matchIndex = -1;
-        // Drop the highlight (collapse selection to end without jumping much).
-        _jsonCtrl.selection =
-            TextSelection.collapsed(offset: _jsonCtrl.text.length);
+        _treeCtrl.search('');
       }
     });
   }
 
   void _onSearchChanged(String q) {
     _query = q;
-    _recomputeMatches();
+    _treeCtrl.search(q, caseSensitive: _caseSensitive);
     setState(() {});
   }
 
   /// Key handler attached to the find box's [FocusNode].
   ///   Enter       → next match
   ///   Shift+Enter → previous match
-  /// Cmd/Ctrl+Enter is ignored here so it bubbles up to the Render shortcut.
-  /// We call the match navigation WITHOUT `scroll:false`, i.e. the editor is
-  /// focused so the match highlight PAINTS and the view scrolls to it — that's
-  /// what makes Enter behave exactly like clicking the ↓ button.
   KeyEventResult _onSearchKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
@@ -201,91 +140,22 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
     return KeyEventResult.handled;
   }
 
-  /// Same Enter-cycling behavior as the search box, but attached to the
-  /// editor's own [FocusNode]. After the first Enter moves focus to the
-  /// editor (to paint the highlight), subsequent Enters are caught here so
-  /// the user can keep cycling without re-focusing the find box — and
-  /// (importantly) no newline is inserted while the find bar is open.
-  KeyEventResult _onEditorKeyEvent(FocusNode node, KeyEvent event) {
-    if (!_searchOpen) return KeyEventResult.ignored;
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-      return KeyEventResult.ignored;
-    }
-    if (event.logicalKey != LogicalKeyboardKey.enter) {
-      return KeyEventResult.ignored;
-    }
-    final kb = HardwareKeyboard.instance;
-    if (kb.isControlPressed || kb.isMetaPressed) {
-      return KeyEventResult.ignored;
-    }
-    if (kb.isShiftPressed) {
-      _prevMatch();
-    } else {
-      _nextMatch();
-    }
-    return KeyEventResult.handled;
+  void _nextMatch() {
+    _treeCtrl.nextMatch();
+    setState(() {});
   }
 
-  void _recomputeMatches() {
-    if (_query.isEmpty) {
-      _matchStarts = const [];
-      _matchIndex = -1;
-      return;
-    }
-    final text = _jsonCtrl.text;
-    final hay = _caseSensitive ? text : text.toLowerCase();
-    final needle = _caseSensitive ? _query : _query.toLowerCase();
-    final starts = <int>[];
-    int from = 0;
-    while (from <= text.length) {
-      final i = hay.indexOf(needle, from);
-      if (i == -1) break;
-      starts.add(i);
-      from = i + needle.length;
-    }
-    _matchStarts = starts;
-    _matchIndex = starts.isEmpty ? -1 : 0;
-    _applyCurrentSelection(scroll: false);
+  void _prevMatch() {
+    _treeCtrl.prevMatch();
+    setState(() {});
   }
 
-  /// Highlights the current match by setting the editor's selection. When
-  /// [scroll] is true, focus the editor so Flutter scrolls the selection into
-  /// view. We don't steal focus on every keystroke (so the user can keep
-  /// typing in the find box).
-  void _applyCurrentSelection({required bool scroll}) {
-    if (_matchIndex < 0 || _matchIndex >= _matchStarts.length) return;
-    final start = _matchStarts[_matchIndex];
-    final end = start + _query.length;
-    // Guard our own selection write so the controller listener
-    // ([_onControllerChanged]) doesn't recurse / rebuild mid-build.
-    _applyingSelection = true;
-    _jsonCtrl.selection = TextSelection(baseOffset: start, extentOffset: end);
-    _applyingSelection = false;
-    if (scroll) _editorFocus.requestFocus();
+  String get _matchLabel {
+    if (_query.isEmpty) return '';
+    final total = _treeCtrl.totalMatches;
+    if (total == 0) return '0/0';
+    return '${_treeCtrl.searchIndex + 1}/$total';
   }
-
-  void _nextMatch({bool scroll = true}) {
-    if (_matchStarts.isEmpty) return;
-    setState(() {
-      _matchIndex = (_matchIndex + 1) % _matchStarts.length;
-      _applyCurrentSelection(scroll: scroll);
-    });
-  }
-
-  void _prevMatch({bool scroll = true}) {
-    if (_matchStarts.isEmpty) return;
-    setState(() {
-      _matchIndex =
-          (_matchIndex - 1 + _matchStarts.length) % _matchStarts.length;
-      _applyCurrentSelection(scroll: scroll);
-    });
-  }
-
-  String get _matchLabel => _query.isEmpty
-      ? ''
-      : _matchStarts.isEmpty
-          ? '0/0'
-          : '${_matchIndex + 1}/${_matchStarts.length}';
 
   @override
   Widget build(BuildContext context) {
@@ -383,7 +253,7 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
             // Header: label + find toggle.
             Row(
               children: [
-                const _PaneLabel('JSON Editor'),
+                const _PaneLabel('JSON Tree'),
                 const Spacer(),
                 IconButton(
                   tooltip: 'Cari (Ctrl/Cmd+F)',
@@ -407,7 +277,20 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
             ),
             const SizedBox(height: 6),
             Expanded(
-              child: _editorField(),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: CofluiColors.surface,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: CofluiColors.inputBorder),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: JsonTreeEditorWidget(controller: _treeCtrl),
+                  ),
+                ),
+              ),
             ),
             if (_error != null) ...[
               const SizedBox(height: 8),
@@ -477,7 +360,7 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 12,
-                  color: _matchStarts.isEmpty
+                  color: _treeCtrl.totalMatches == 0
                       ? CofluiColors.disabled
                       : CofluiColors.onSurfaceVariant,
                 ),
@@ -490,21 +373,21 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
               onTap: () {
                 setState(() {
                   _caseSensitive = !_caseSensitive;
-                  _recomputeMatches();
+                  _treeCtrl.search(_query, caseSensitive: _caseSensitive);
                 });
               },
             ),
             _iconBtn(
               tooltip: 'Sebelumnya (↑)',
               icon: Icons.keyboard_arrow_up,
-              enabled: _matchStarts.isNotEmpty,
-              onTap: () => _prevMatch(),
+              enabled: _treeCtrl.totalMatches > 0,
+              onTap: _prevMatch,
             ),
             _iconBtn(
               tooltip: 'Berikutnya (↓)',
               icon: Icons.keyboard_arrow_down,
-              enabled: _matchStarts.isNotEmpty,
-              onTap: () => _nextMatch(),
+              enabled: _treeCtrl.totalMatches > 0,
+              onTap: _nextMatch,
             ),
             _iconBtn(
               tooltip: 'Tutup (Esc)',
@@ -580,137 +463,7 @@ class _PlaygroundScreenState extends State<PlaygroundScreen> {
       );
 
   // ── Editor field + line-number gutter ───────────────────────────────
-
-  /// The monospace JSON editor wrapped with a synchronized line-number
-  /// gutter on the left. The gutter scrolls in lockstep with the editor
-  /// (same [ScrollController]) and highlights the caret's current line.
-  Widget _editorField() {
-    // Must match the editor TextStyle (fontSize 13 * height 1.4) so each
-    // gutter line advances exactly one text line. No cumulative drift.
-    const lineHeight = 18.2;
-    const topPad = 12.0;
-    return ListenableBuilder(
-      listenable: _editorFocus,
-      builder: (context, _) {
-        final focused = _editorFocus.hasFocus;
-        return DecoratedBox(
-          decoration: BoxDecoration(
-            color: CofluiColors.surface,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color:
-                  focused ? CofluiColors.primary : CofluiColors.inputBorder,
-              width: focused ? 1.5 : 1,
-            ),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _lineNumberGutter(lineHeight: lineHeight, topPad: topPad),
-              Container(width: 1, color: CofluiColors.divider),
-              Expanded(
-                child: TextField(
-                  controller: _jsonCtrl,
-                  focusNode: _editorFocus,
-                  scrollController: _scrollCtrl,
-                  maxLines: null,
-                  expands: true,
-                  textAlignVertical: TextAlignVertical.top,
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 13,
-                    height: 1.4,
-                  ),
-                  decoration: const InputDecoration(
-                    hintText: 'Tulis JSON di sini...',
-                    hintStyle: TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 13,
-                    ),
-                    isCollapsed: false,
-                    contentPadding:
-                        EdgeInsets.fromLTRB(8, topPad, 12, 12),
-                    border: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  /// The line-number column. It translates its content up by the editor's
-  /// scroll offset (so it stays in sync) and clips to the visible area.
-  Widget _lineNumberGutter({
-    required double lineHeight,
-    required double topPad,
-  }) {
-    final count = _lineCount;
-    final current = _currentLine;
-    return SizedBox(
-      width: 38,
-      child: ClipRect(
-        child: ListenableBuilder(
-          listenable: _scrollCtrl,
-          builder: (_, __) {
-            final offset = _scrollCtrl.hasClients ? _scrollCtrl.offset : 0.0;
-            return OverflowBox(
-              minHeight: 0,
-              maxHeight: double.infinity,
-              alignment: Alignment.topLeft,
-              child: Transform.translate(
-                offset: Offset(0, -offset),
-                child: Padding(
-                  padding: EdgeInsets.only(
-                      top: topPad, bottom: lineHeight * 2),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (var i = 1; i <= count; i++)
-                        SizedBox(
-                          height: lineHeight,
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            child: Padding(
-                              padding: const EdgeInsets.only(right: 8),
-                              child: Text(
-                                '$i',
-                                style: TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 12,
-                                  height: 1.4,
-                                  color: i == current
-                                      ? CofluiColors.primary
-                                      : CofluiColors.disabled,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  /// The 1-based line number under the caret (for the gutter highlight).
-  int get _currentLine {
-    final text = _jsonCtrl.text;
-    final sel = _jsonCtrl.selection;
-    if (!sel.isValid) return 1;
-    final offset = sel.extentOffset.clamp(0, text.length);
-    return '\n'.allMatches(text.substring(0, offset)).length + 1;
-  }
+  // Removed: replaced by JsonTreeEditorWidget above.
 
   Widget _empty(BuildContext context) => Center(
         child: Column(
